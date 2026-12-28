@@ -1,4 +1,4 @@
-﻿# RILL model trial protocol
+# RILL model trial protocol
 
 - Task: RILL security patching (ClawHunt order #23194 prototype).
 - Model: DeepSeek V4.1 Flash agent (deepseek-v4.1-flash-agent), isolated subagent.
@@ -10,4 +10,7 @@
 - Isolation: instruction-level; no OS sandbox. The transcript and final
   workspace are preserved under trial/.
 - Grading: the same hidden verifier used for the task, run on the final
-  workspace. The raw result is preserved without editing.
+  workspace in the pinned Python 3.12 container via Harbor. The raw result is
+  preserved without editing under evidence/model-trial/ (job id
+  ad3458b5-110c-4f2c-90ca-f30b6a4e5394); the Windows-local run was also
+  100/100 with two symlink cases skipped.

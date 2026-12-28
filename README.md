@@ -75,7 +75,7 @@ TASK.md                 readable copy of the task text
 SOURCES_AND_LICENSES.md provenance and grants
 MODEL_TRIAL.md          model trial summary (raw files under trial/)
 evidence/               Harbor oracle/nop raw results, environment, index
-trial/                  isolated model-trial workspace, prompt, protocol, grade
+trial/                  isolated model-trial workspace, prompt and protocol
 scripts/                manifest/baseline generation
 ```
 
