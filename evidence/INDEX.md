@@ -1,4 +1,4 @@
-﻿# Evidence index — RILL security-patching task
+# Evidence index — RILL security-patching task
 
 All dates are 2026-12-29 (Asia/Shanghai).  Environment: Harbor 0.31.0, Docker
 29.1.3 (normal user, Ubuntu 24.04), image
@@ -9,7 +9,7 @@ No Python package is installed; runtime is the standard library.
 
 | run | agent | job id | runtime | score | reward | hidden | network |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `oracle-rill-v3` | oracle (reference solution) | `72211a9f-f5ef-4484-94ba-6dae64a6f783` | 49 s | 100.00 | 1.0 | 48/48 | lo |
+| `oracle-rill-v3` | oracle (reference solution) | `72211a9f-f5ef-4484-94ba-6dae64a6f783` | 52 s | 100.00 | 1.0 | 48/48 | lo |
 | `nop-rill-v1` | nop (vulnerable starter) | `e514ec25-7b7a-479f-9a25-9156a296ae05` | 39 s | 53.94 | 0.0 | 27/48 | lo |
 | `trial-rill-linux` | nop over the model-trial workspace | `ad3458b5-110c-4f2c-90ca-f30b6a4e5394` | 46 s | 100.00 | 1.0 | 48/48 | lo |
 

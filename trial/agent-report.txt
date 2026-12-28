@@ -1,0 +1,18 @@
+Implemented the RILL security patch.
+
+**Files changed**
+- `rill/expr.py` — replaced `eval` with a lexer, recursive-descent parser, and tree interpreter for the SPEC section 5 language; enforces source/nesting limits, types, calls, finite arithmetic, and rejects Python constructs/attributes/calls with `E_EXPR`.
+- `rill/checkpoint.py` — version 2 JSON checkpoints with strict schema/digest/window validation, size limit, duplicate-key/non-finite/trailing-garbage rejection, name validation and containment, symlink/non-regular refusal, and atomic save via temp file + `os.replace`.
+- `rill/state.py` — added strict window ordering and UTF-8 key validation.
+- `tests/test_security_regressions.py` — 17 new `unittest` functions covering all four findings and format/validation edge cases.
+- `SECURITY_REPORT.md` — root causes, fixes, and test summary.
+
+**Verification**
+- `python -m unittest discover -s tests -p "test_*.py"` → **Ran 32 tests, OK (1 platform skip)**. On this Windows host the symlink test is skipped because symlink creation is not permitted.
+- Ran the same regression tests against a temporary reconstruction of the original `rill/expr.py` and `rill/checkpoint.py`: **nine test functions fail on the baseline**, including expression code execution/syntax rejection, runtime type checks, length/nesting limits, checkpoint JSON format, valid v2 loading, legacy pickle rejection, and name traversal.
+- Static AST check of `rill/` found **no banned imports or `eval`/`exec`/`compile`/`__import__` calls**.
+- CLI smoke tests: malicious expression → exit 3 `E_EXPR`, no output; traversal checkpoint name → exit 2 `E_CHECKPOINT`, no file created.
+- Example job runs with exit 0.
+- No changes to `docs/`, `README.md`, `tests/test_public.py`, or `examples/`.
+
+**Unresolved:** none.

@@ -82,6 +82,7 @@ change and is not part of this quote.
 ## Raw artefacts
 
 * `trial/workspace/` — final model tree.
+* `trial/agent-report.txt` — the model's closing report (verbatim).
 * `trial/prompt.txt` — prompt (absolute host paths redacted for publication).
 * `trial/instruction.md` — the task text the model received.
 * `trial/TRIAL_PROTOCOL.md` — setup, date and isolation note.
