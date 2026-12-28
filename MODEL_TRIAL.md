@@ -8,7 +8,10 @@
 * **Inputs**: `trial/instruction.md` and a copy of the starter workspace
   (`trial/workspace`) only.  The reference solution, hidden tests, verifier,
   baseline copy and bid material were outside the workspace and the agent was
-  instructed not to read them.
+  instructed not to read them.  The trial text predates a minor later
+  clarification to the final task ("at least five assertion statements"); the
+  model's 33 assertions already satisfy the final text, so the result is still
+  representative.
 * **Isolation**: instruction-level, **not** an OS sandbox.  The agent had
   ordinary file/shell tools; its final diff is independent of the reference
   (line-level SequenceMatcher ratios 0.28 for `expr.py` and 0.35 for
