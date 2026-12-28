@@ -1,4 +1,4 @@
-# RILL — stream-processing security-patching task (Harbor 1.4)
+﻿# RILL — stream-processing security-patching task (Harbor 1.4)
 
 An expert **Security Patching** task for the **stream-processing** domain,
 built for ClawHunt order #23194.  RILL is a small event-time tumbling-window
@@ -15,17 +15,17 @@ production system.
 
 | check | result | raw artefact |
 | --- | --- | --- |
-| Harbor oracle (reference solution) | **reward 1.0**, score 100.00/100, resolved=true, hidden 48/48 | `evidence/oracle-rill-v2/` |
+| Harbor oracle (reference solution) | **reward 1.0**, score 100.00/100, resolved=true, hidden 48/48 | `evidence/oracle-rill-v3/` |
 | Harbor nop (unmodified vulnerable starter) | **reward 0.0**, score 53.94/100, resolved=false, hidden 27/48 | `evidence/nop-rill-v1/` |
 | Runtime network isolation | only `lo` in `/sys/class/net` in both runs | `evidence/*/network-interfaces.txt` |
-| Public tests | 15/15 on reference and baseline | `evidence/oracle-rill-v2/test-stdout.txt` |
-| Reference regression tests | 8 unittest functions, all pass; 8/8 fail on baseline (Linux) | `evidence/oracle-rill-v2/rubric.json` |
+| Public tests | 15/15 on reference and baseline | `evidence/oracle-rill-v3/test-stdout.txt` |
+| Reference regression tests | 8 unittest functions, all pass; 8/8 fail on baseline (Linux) | `evidence/oracle-rill-v3/rubric.json` |
 | Hidden suite | 48 black-box cases (19 security, 29 functional) | `harbor/tests/verifier/hidden_tests.py` |
 | Model trial (DeepSeek V4.1 Flash agent) | **100.00/100, reward 1.0**, hidden 48/48, 17 added tests / 33 assertions, 6 baseline failures | `MODEL_TRIAL.md`, `trial/`, `evidence/model-trial/` |
 
 Harbor 0.31.0, Docker 29.1.3, image
 `python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2`.
-Oracle job id `796415bb-9781-4fab-ac4f-b525718c1473`, nop job id
+Oracle job id `72211a9f-f5ef-4484-94ba-6dae64a6f783`, nop job id
 `e514ec25-7b7a-479f-9a25-9156a296ae05` (2026-12-29).  The bid-stage unit run
 on Windows also gave reference 100/100 and baseline 53.94/100; the Linux
 container additionally exercises the two symlink tests.

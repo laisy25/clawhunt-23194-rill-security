@@ -1,4 +1,4 @@
-# RILL security-patching rubric (100 points, executable)
+﻿# RILL security-patching rubric (100 points, executable)
 
 The authoritative implementation is `harbor/tests/verifier/run_verifier.py`
 plus the static checks in `harbor/tests/verifier/checks.py` and the hidden
@@ -60,7 +60,7 @@ part of the delivered starter and is protected by hash.
 | reference solution (`oracle`) | 100.00 | true | 1.0 | 60.00 | 48/48 | 19/19 | 29/29 | 15 | 10 | 10 | 5 |
 | vulnerable baseline (`nop`) | 53.94 | false | 0.0 | 35.94 | 27/48 | 4/19 | 23/29 | 0 | 5 | 8 | 5 |
 
-Raw outputs: `evidence/oracle-rill-v2/` and `evidence/nop-rill-v1/`.  The
+Raw outputs: `evidence/oracle-rill-v3/` and `evidence/nop-rill-v1/`.  The
 container reported only the loopback interface (`lo`) in both runs.
 
 ## Reproduce
