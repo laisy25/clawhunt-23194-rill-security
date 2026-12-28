@@ -46,7 +46,10 @@ agent was instructed not to read them.  The isolation is instruction-level,
 not an OS sandbox; this limitation is recorded in `MODEL_TRIAL.md`.  The
 trial prompt, final diff, tests and verifier output are preserved under
 `trial/` and `evidence/model-trial/`, and results are reported as produced,
-whether passing or failing.
+whether passing or failing.  The model-generated patch in `trial/workspace` is
+an output of this project and is included under the same MIT/CC BY grants; no
+third-party code is knowingly incorporated in it (line-level overlap with the
+reference is reported in `MODEL_TRIAL.md`).
 
 ## Licenses
 
