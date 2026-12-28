@@ -1,0 +1,7 @@
+{
+  "filter": "value >= 0",
+  "map": "value * 2",
+  "window_size": 1000,
+  "allowed_out_of_order": 100,
+  "allowed_lateness": 200
+}

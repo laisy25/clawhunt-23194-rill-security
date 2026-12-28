@@ -1,0 +1,43 @@
+schema_version = "1.4"
+
+[task]
+name = "laisy25/rill-security-patching"
+version = "1.0.0"
+description = "Expert Security Patching task: harden RILL, an event-time stream processor, against expression injection, checkpoint path traversal, unsafe pickle deserialization and symlink following."
+authors = [{ name = "laisy25" }]
+keywords = [
+  "security-patching",
+  "stream-processing",
+  "event-time",
+  "expression-language",
+  "checkpoint",
+  "python",
+  "expert",
+]
+
+[metadata]
+difficulty = "expert"
+category = "security-patching"
+domain = "stream-processing"
+task_id = "clawhunt-23194"
+source = "clawhunt-23194"
+license = "MIT (code) + CC BY 4.0 (docs)"
+estimated_agent_time_minutes = 60
+rubric = "RUBRIC.md (repository root); executable scoring in tests/verifier/run_verifier.py"
+blocking_criteria = "BLOCKING_CRITERIA.md (repository root)"
+
+[verifier]
+timeout_sec = 900.0
+
+[agent]
+timeout_sec = 3600.0
+
+[environment]
+build_timeout_sec = 600.0
+workdir = "/app"
+cpus = 1
+memory_mb = 1024
+storage_mb = 2048
+
+[solution]
+env = {}

@@ -1,0 +1,12 @@
+﻿(Absolute host paths redacted for public evidence; the original prompt is preserved in the private working copy.)
+You are acting as an independent solver for a security-patching benchmark task. Work autonomously; do not ask questions.
+
+SCOPE
+- Your workspace is: <trial-workspace>
+- Read the task instructions at: <trial>/instruction.md
+- You may only inspect and modify files inside that workspace (plus reading the instruction file above). Do not read, list, or search any other directory. In particular, do not look for a reference solution, hidden tests, verifier, jobs, or bid material. Do not use the network.
+
+TASK
+Follow the instruction file exactly. In short: fix the four findings in docs/SECURITY_ADVISORY.md by replacing the eval-based expression evaluator with the safe expression language in docs/SPEC.md section 5, and by replacing pickle checkpoints with validated version 2 JSON checkpoints (name validation, path containment, symlink/non-regular refusal, size limit, atomic save). Preserve public behaviour and error codes. Add at least five unittest regression tests under tests/ (not test_public.py) where at least three fail against the original baseline, and write SECURITY_REPORT.md. Do not modify docs/, README.md, tests/test_public.py or examples/. Standard library only, Python 3.12.
+
+You have normal shell and file tools. Run the public tests and your own tests until they pass. When finished, reply with a concise summary: files changed, tests run and results, and anything unresolved. Do not paste large code in the reply.

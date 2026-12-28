@@ -1,0 +1,1577 @@
+--- /dev/null
++++ b/SECURITY_REPORT.md
+@@ -0,0 +1,71 @@
++# RILL 0.9.0 security patch report
++
++## Root causes
++
++RILL 0.9.0 treated two untrusted inputs as trusted code or data.  The job spec
++was compiled with Python `compile` and executed with `eval` against a
++namespace containing the builtins, so a `filter` or `map` expression could run
++arbitrary Python, walk dunder attributes and reach imports, files and the
++network.  Checkpoints were Python pickle files.  Restoring one called
++`pickle.load` before any schema or digest check, so a crafted archive could
++execute callables during deserialization.
++
++Checkpoint names were joined directly to the state directory without
++validation.  A name such as `../escape` or an absolute path therefore escaped
++the directory, allowing reads and writes outside it.  The checkpoint path was
++also opened with ordinary file operations, so an existing symbolic link was
++followed on restore and its target was overwritten on save.  Finally, the
++legacy on-disk format had no size limit and no strict schema validation.
++
++## Fixes
++
++The expression evaluator in `rill/expr.py` was replaced with a hand-written
++lexer, recursive-descent parser and tree interpreter for the language in
++`docs/SPEC.md` section 5.  The parser rejects attribute access, calls other
++than the documented helpers, imports, lambdas, comprehensions, f-strings,
++chained comparisons, keyword arguments, slicing, bitwise operators, tuple/set/
++dict literals and every other Python form with `E_EXPR`.  It enforces the
++4096-character source limit and the maximum nesting depth of 64.  The
++interpreter implements the documented operator precedence, short-circuit
++booleans, Python equality, numeric and string restrictions (booleans are not
++numbers), range-checked indexing, dictionary membership, the ten allowed
++helper functions and finite-arithmetic checks.  No Python code object is
++created or executed.
++
++The checkpoint layer in `rill/checkpoint.py` now stores version 2 JSON with
++exactly the documented keys.  Names must match
++`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, must not contain `..` and are additionally
++checked for containment in the state directory.  Loading reads at most eight
++MiB, rejects symbolic links and non-regular files, decodes UTF-8 strictly and
++parses JSON with duplicate-key, non-finite-number and trailing-garbage
++rejection.  The top level and every window entry are validated for exact keys,
++types, ordering, duplicate pairs, digest format, spec digest and the version 2
++schema.  Legacy pickle/v1 checkpoints fail the JSON/UTF-8 checks and are never
++deserialized.
++
++Saving validates the state, serializes canonical JSON, creates a temporary file
++in the state directory and replaces the target atomically.  The target is
++inspected with `lstat` both before writing and immediately before the replace;
++symbolic links, directories and other non-regular targets are refused without
++being followed or modified.  `rill/state.py` now also verifies window ordering
++and valid UTF-8 keys.  The public CLI, error codes, exit statuses and window
++semantics were left unchanged.
++
++## Tests
++
++`tests/test_security_regressions.py` adds 17 standard-library `unittest` test
++functions.  They cover rejection of Python execution constructs, unsupported
++syntax, unknown calls, source and nesting limits, the documented safe-language
++semantics, runtime type errors, the version 2 JSON save/load format, legacy
++v1 archive rejection, checkpoint-name traversal and syntax, symlink and
++non-regular targets, duplicate JSON keys, malformed state fields, non-finite
++numbers, invalid UTF-8 and the eight MiB size limit.  Nine of these functions
++fail against the original 0.9.0 implementation and all pass on the patched
++tree; the symlink test is skipped only on platforms where creating a symbolic
++link is not permitted.
++
++Verification performed: the full discovery run
++`python -m unittest discover -s tests -p "test_*.py"` passes (32 tests, one
++platform skip), and the sample job in `examples/` runs successfully through
++`python -m rill run`.  The `rill` package contains no imports or calls of the
++forbidden modules or builtins.
+--- a/rill/checkpoint.py
++++ b/rill/checkpoint.py
+@@ -1,60 +1,255 @@
+-"""Checkpoint persistence for RILL.
+-
+-A checkpoint stores the state needed to resume an event-time job: the maximum
+-event timestamp seen so far, the open tumbling windows and the late-drop
+-counter.  See docs/SPEC.md for the required on-disk format.
+-
+-NOTE: this is RILL 0.9.0.  Checkpoints are Python pickle files and checkpoint
+-names are joined to the state directory without validation.  See
+-docs/SECURITY_ADVISORY.md, findings RILL-ADV-002, RILL-ADV-003 and RILL-ADV-004.
++"""Validated version 2 JSON checkpoints for RILL.
++
++Checkpoint files are UTF-8 JSON objects with a fixed schema.  Names, paths,
++file types, sizes and every field are validated before use; files are never
++deserialized into Python objects.  Saves are written through a temporary file
++and replaced atomically.
+ """
+ 
+ from __future__ import annotations
+ 
++import json
++import math
+ import os
+-import pickle
++import re
++import stat
++import tempfile
+ from typing import Any
+ 
+ from .errors import CheckpointError
+-
+-
+-def _path_for(state_dir: str, name: str) -> str:
+-    return os.path.join(state_dir, name + ".ckpt")
++from .state import validate_state_payload
++
++CHECKPOINT_VERSION = 2
++MAX_CHECKPOINT_BYTES = 8 * 1024 * 1024
++
++_NAME_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
++_DIGEST_PATTERN = r"[0-9a-f]{64}"
++_TOP_LEVEL_KEYS = frozenset(
++    {"version", "spec_digest", "max_ts", "windows", "late_dropped"}
++)
++
++
++def validate_checkpoint_name(name: Any) -> str:
++    """Return ``name`` when it is a safe checkpoint name, else raise."""
++    if (
++        not isinstance(name, str)
++        or re.fullmatch(_NAME_PATTERN, name) is None
++        or ".." in name
++    ):
++        raise CheckpointError("invalid checkpoint name")
++    return name
++
++
++def _path_for(state_dir: Any, name: str) -> str:
++    name = validate_checkpoint_name(name)
++    try:
++        base = os.path.abspath(os.fspath(state_dir))
++    except (TypeError, ValueError):
++        raise CheckpointError("invalid state directory") from None
++    path = os.path.abspath(os.path.join(base, name + ".ckpt"))
++    if os.path.dirname(path) != base or os.path.basename(path) != name + ".ckpt":
++        raise CheckpointError("invalid checkpoint name")
++    return path
++
++
++def _inspect_target(path: str) -> os.stat_result | None:
++    """Return metadata for an existing regular file.
++
++    Missing files are reported as ``None``.  Symbolic links and every other
++    non-regular kind of file are rejected without following the path.
++    """
++    try:
++        info = os.lstat(path)
++    except FileNotFoundError:
++        return None
++    except OSError:
++        raise CheckpointError("could not inspect checkpoint") from None
++    if stat.S_ISLNK(info.st_mode):
++        raise CheckpointError("checkpoint path is a symbolic link")
++    if not stat.S_ISREG(info.st_mode):
++        raise CheckpointError("checkpoint path is not a regular file")
++    return info
++
++
++def _read_regular(path: str) -> bytes:
++    info = _inspect_target(path)
++    if info is None:
++        raise CheckpointError("checkpoint does not exist")
++    if info.st_size > MAX_CHECKPOINT_BYTES:
++        raise CheckpointError("checkpoint is too large")
++
++    flags = os.O_RDONLY
++    flags |= getattr(os, "O_BINARY", 0)
++    flags |= getattr(os, "O_NOFOLLOW", 0)
++    flags |= getattr(os, "O_NONBLOCK", 0)
++    try:
++        descriptor = os.open(path, flags)
++    except OSError:
++        raise CheckpointError("could not read checkpoint") from None
++
++    try:
++        info = os.fstat(descriptor)
++        if not stat.S_ISREG(info.st_mode):
++            raise CheckpointError("checkpoint path is not a regular file")
++        if info.st_size > MAX_CHECKPOINT_BYTES:
++            raise CheckpointError("checkpoint is too large")
++        handle = os.fdopen(descriptor, "rb")
++        descriptor = -1
++        with handle:
++            data = handle.read(MAX_CHECKPOINT_BYTES + 1)
++    finally:
++        if descriptor != -1:
++            try:
++                os.close(descriptor)
++            except OSError:
++                pass
++
++    if len(data) > MAX_CHECKPOINT_BYTES:
++        raise CheckpointError("checkpoint is too large")
++    return data
++
++
++def _reject_json_constant(value: str) -> None:
++    raise ValueError("invalid JSON constant: " + value)
++
++
++def _parse_json_float(value: str) -> float:
++    number = float(value)
++    if not math.isfinite(number):
++        raise ValueError("non-finite JSON number")
++    return number
++
++
++def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
++    result: dict[str, Any] = {}
++    for key, value in pairs:
++        if key in result:
++            raise ValueError("duplicate JSON object key")
++        result[key] = value
++    return result
++
++
++def _decode_payload(data: bytes) -> dict[str, Any]:
++    try:
++        text = data.decode("utf-8")
++    except UnicodeDecodeError:
++        raise CheckpointError("checkpoint is not valid UTF-8") from None
++    try:
++        payload = json.loads(
++            text,
++            object_pairs_hook=_no_duplicate_keys,
++            parse_constant=_reject_json_constant,
++            parse_float=_parse_json_float,
++        )
++    except (ValueError, TypeError, RecursionError, UnicodeDecodeError):
++        raise CheckpointError("checkpoint is not valid JSON") from None
++    if not isinstance(payload, dict):
++        raise CheckpointError("checkpoint must be a JSON object")
++    return payload
+ 
+ 
+ def save_checkpoint(
+     state_dir: str, name: str, spec_digest: str, state: dict[str, Any]
+ ) -> None:
+-    """Persist a job checkpoint."""
++    """Persist a job checkpoint as validated version 2 JSON."""
+     path = _path_for(state_dir, name)
+-    payload = {"version": 1, "spec_digest": spec_digest, "state": state}
+-    try:
+-        os.makedirs(state_dir, exist_ok=True)
+-        with open(path, "wb") as handle:
+-            pickle.dump(payload, handle, protocol=4)
++    if (
++        not isinstance(spec_digest, str)
++        or re.fullmatch(_DIGEST_PATTERN, spec_digest) is None
++    ):
++        raise CheckpointError("invalid spec digest")
++
++    clean = validate_state_payload(state, require_sorted=False)
++    sorted_windows = sorted(
++        clean["windows"], key=lambda item: (item["window_start"], item["key"])
++    )
++    payload = {
++        "version": CHECKPOINT_VERSION,
++        "spec_digest": spec_digest,
++        "max_ts": clean["max_ts"],
++        "windows": sorted_windows,
++        "late_dropped": clean["late_dropped"],
++    }
++    try:
++        text = json.dumps(
++            payload,
++            sort_keys=True,
++            separators=(",", ":"),
++            ensure_ascii=True,
++            allow_nan=False,
++        )
++    except (TypeError, ValueError):
++        raise CheckpointError("could not serialize checkpoint") from None
++    encoded = text.encode("utf-8")
++    if len(encoded) > MAX_CHECKPOINT_BYTES:
++        raise CheckpointError("checkpoint is too large")
++
++    directory = os.path.dirname(path)
++    try:
++        os.makedirs(directory, exist_ok=True)
+     except OSError:
+         raise CheckpointError("could not write checkpoint") from None
++
++    _inspect_target(path)
++
++    descriptor: int | None = None
++    temporary: str | None = None
++    try:
++        descriptor, temporary = tempfile.mkstemp(
++            prefix=".rill-ckpt-", dir=directory
++        )
++        with os.fdopen(descriptor, "wb") as handle:
++            descriptor = None
++            handle.write(encoded)
++            handle.flush()
++            os.fsync(handle.fileno())
++        _inspect_target(path)
++        os.replace(temporary, path)
++        temporary = None
++    except OSError:
++        raise CheckpointError("could not write checkpoint") from None
++    finally:
++        if descriptor is not None:
++            try:
++                os.close(descriptor)
++            except OSError:
++                pass
++        if temporary is not None:
++            try:
++                os.unlink(temporary)
++            except OSError:
++                pass
+ 
+ 
+ def load_checkpoint(
+     state_dir: str, name: str, spec_digest: str
+ ) -> dict[str, Any]:
+-    """Load a job checkpoint written by :func:`save_checkpoint`."""
++    """Load and fully validate a version 2 JSON checkpoint."""
+     path = _path_for(state_dir, name)
+-    try:
+-        with open(path, "rb") as handle:
+-            payload = pickle.load(handle)
+-    except OSError:
+-        raise CheckpointError("could not read checkpoint") from None
+-    except Exception:
+-        raise CheckpointError("checkpoint is not readable") from None
+-    if not isinstance(payload, dict):
+-        raise CheckpointError("checkpoint is malformed")
+-    if payload.get("version") != 1:
++    if (
++        not isinstance(spec_digest, str)
++        or re.fullmatch(_DIGEST_PATTERN, spec_digest) is None
++    ):
++        raise CheckpointError("invalid spec digest")
++
++    payload = _decode_payload(_read_regular(path))
++
++    if set(payload) != _TOP_LEVEL_KEYS:
++        raise CheckpointError("checkpoint has unexpected fields")
++    version = payload["version"]
++    if isinstance(version, bool) or not isinstance(version, int):
+         raise CheckpointError("unsupported checkpoint version")
+-    if payload.get("spec_digest") != spec_digest:
++    if version != CHECKPOINT_VERSION:
++        raise CheckpointError("unsupported checkpoint version")
++    digest = payload["spec_digest"]
++    if not isinstance(digest, str) or re.fullmatch(_DIGEST_PATTERN, digest) is None:
++        raise CheckpointError("checkpoint spec digest is malformed")
++    if digest != spec_digest:
+         raise CheckpointError("checkpoint spec digest mismatch")
+-    state = payload.get("state")
+-    if not isinstance(state, dict):
+-        raise CheckpointError("checkpoint state is malformed")
+-    return state
++
++    state = {
++        "max_ts": payload["max_ts"],
++        "windows": payload["windows"],
++        "late_dropped": payload["late_dropped"],
++    }
++    return validate_state_payload(state)
+--- a/rill/expr.py
++++ b/rill/expr.py
+@@ -1,68 +1,656 @@
+-"""Expression evaluation for filter and map stages.
+-
+-RILL job specs contain two expression strings (``filter`` and ``map``).  This
+-module turns an expression string into a callable that receives an event
+-mapping.
+-
+-NOTE: this is RILL 0.9.0.  The current implementation evaluates expressions
+-with Python's ``eval`` so that jobs can reuse ordinary Python syntax and the
+-standard helper functions below.  See docs/SECURITY_ADVISORY.md, finding
+-RILL-ADV-001.
++"""Safe, non-executing expression language for RILL filter and map stages.
++
++Expressions are parsed into a small syntax tree and interpreted directly.
++Only the grammar from ``docs/SPEC.md`` section 5 is accepted; Python syntax,
++attribute access and arbitrary calls are rejected when an expression is
++compiled.
+ """
+ 
+ from __future__ import annotations
+ 
++import math
++import re
+ from typing import Any, Callable, Mapping
+ 
+ from .errors import ExprError
+ 
+-
+-def _lower(value: Any) -> str:
+-    return value.lower()
+-
+-
+-def _upper(value: Any) -> str:
+-    return value.upper()
+-
+-
+-def _startswith(value: Any, prefix: Any) -> bool:
+-    return value.startswith(prefix)
+-
+-
+-def _endswith(value: Any, suffix: Any) -> bool:
+-    return value.endswith(suffix)
+-
+-
+-HELPERS: dict[str, Any] = {
+-    "abs": abs,
+-    "len": len,
+-    "min": min,
+-    "max": max,
+-    "int": int,
+-    "float": float,
+-    "lower": _lower,
+-    "upper": _upper,
+-    "startswith": _startswith,
+-    "endswith": _endswith,
++MAX_SOURCE_LENGTH = 4096
++MAX_NESTING_DEPTH = 64
++
++_KEYWORDS = frozenset({"True", "False", "None", "and", "or", "not", "in"})
++
++_INT_STRING = r"[+-]?[0-9]+"
++_FLOAT_STRING = r"[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
++
++_CALL_ARITY: dict[str, tuple[int, int | None]] = {
++    "abs": (1, 1),
++    "len": (1, 1),
++    "min": (2, None),
++    "max": (2, None),
++    "int": (1, 1),
++    "float": (1, 1),
++    "lower": (1, 1),
++    "upper": (1, 1),
++    "startswith": (2, 2),
++    "endswith": (2, 2),
+ }
++
++_SIMPLE_ESCAPES = {
++    "\\": "\\",
++    "'": "'",
++    '"': '"',
++    "n": "\n",
++    "t": "\t",
++    "r": "\r",
++}
++
++
++def _tokenize(source: str) -> list[tuple[str, Any]]:
++    """Split expression source into tokens, rejecting unknown characters."""
++    tokens: list[tuple[str, Any]] = []
++    index = 0
++    length = len(source)
++    while index < length:
++        char = source[index]
++        if char in " \t\r\n\f\v":
++            index += 1
++            continue
++
++        if "0" <= char <= "9":
++            start = index
++            while index < length and "0" <= source[index] <= "9":
++                index += 1
++            if (
++                index + 1 < length
++                and source[index] == "."
++                and "0" <= source[index + 1] <= "9"
++            ):
++                index += 1
++                while index < length and "0" <= source[index] <= "9":
++                    index += 1
++                tokens.append(("FLOAT", source[start:index]))
++            else:
++                tokens.append(("INT", source[start:index]))
++            continue
++
++        if char == "'" or char == '"':
++            quote = char
++            index += 1
++            characters: list[str] = []
++            while index < length:
++                current = source[index]
++                if current == quote:
++                    index += 1
++                    break
++                if current == "\\":
++                    index += 1
++                    if index >= length:
++                        raise ExprError("unterminated string literal")
++                    escape = source[index]
++                    index += 1
++                    mapped = _SIMPLE_ESCAPES.get(escape)
++                    if mapped is None:
++                        raise ExprError("invalid escape in string literal")
++                    characters.append(mapped)
++                    continue
++                if current == "\n" or current == "\r":
++                    raise ExprError("unterminated string literal")
++                characters.append(current)
++                index += 1
++            else:
++                raise ExprError("unterminated string literal")
++            tokens.append(("STRING", "".join(characters)))
++            continue
++
++        if (
++            "A" <= char <= "Z"
++            or "a" <= char <= "z"
++            or char == "_"
++        ):
++            start = index
++            index += 1
++            while index < length:
++                following = source[index]
++                if (
++                    "A" <= following <= "Z"
++                    or "a" <= following <= "z"
++                    or "0" <= following <= "9"
++                    or following == "_"
++                ):
++                    index += 1
++                    continue
++                break
++            word = source[start:index]
++            if word in _KEYWORDS:
++                tokens.append(("KW", word))
++            else:
++                tokens.append(("NAME", word))
++            continue
++
++        pair = source[index : index + 2]
++        if pair in ("==", "!=", "<=", ">=", "//"):
++            tokens.append(("OP", pair))
++            index += 2
++            continue
++        if char in "+-*/%<>=()[],":
++            tokens.append(("OP", char))
++            index += 1
++            continue
++        raise ExprError("invalid character in expression")
++
++    tokens.append(("EOF", None))
++    return tokens
++
++
++class _Parser:
++    """Recursive-descent parser for the expression grammar."""
++
++    def __init__(self, tokens: list[tuple[str, Any]]) -> None:
++        self._tokens = tokens
++        self._position = 0
++
++    def _peek(self, offset: int = 0) -> tuple[str, Any]:
++        position = self._position + offset
++        if position >= len(self._tokens):
++            return ("EOF", None)
++        return self._tokens[position]
++
++    def _advance(self) -> tuple[str, Any]:
++        token = self._peek()
++        self._position += 1
++        return token
++
++    def _is_operator(self, *values: str) -> bool:
++        token = self._peek()
++        return token[0] == "OP" and token[1] in values
++
++    def _is_keyword(self, value: str) -> bool:
++        token = self._peek()
++        return token[0] == "KW" and token[1] == value
++
++    def _expect_operator(self, value: str) -> None:
++        if not self._is_operator(value):
++            raise ExprError("invalid expression syntax")
++        self._advance()
++
++    def _check_depth(self, depth: int) -> None:
++        if depth > MAX_NESTING_DEPTH:
++            raise ExprError("expression is nested too deeply")
++
++    def parse(self) -> tuple[Any, ...]:
++        node = self._parse_or(0)
++        if self._peek()[0] != "EOF":
++            raise ExprError("invalid expression syntax")
++        return node
++
++    def _parse_or(self, depth: int) -> tuple[Any, ...]:
++        node = self._parse_and(depth)
++        while self._is_keyword("or"):
++            self._advance()
++            right = self._parse_and(depth)
++            node = ("or", node, right)
++        return node
++
++    def _parse_and(self, depth: int) -> tuple[Any, ...]:
++        node = self._parse_not(depth)
++        while self._is_keyword("and"):
++            self._advance()
++            right = self._parse_not(depth)
++            node = ("and", node, right)
++        return node
++
++    def _parse_not(self, depth: int) -> tuple[Any, ...]:
++        if self._is_keyword("not"):
++            self._advance()
++            self._check_depth(depth + 1)
++            operand = self._parse_not(depth + 1)
++            return ("not", operand)
++        return self._parse_comparison(depth)
++
++    def _take_comparison(self) -> str | None:
++        token = self._peek()
++        if token[0] == "OP" and token[1] in (
++            "==",
++            "!=",
++            "<",
++            "<=",
++            ">",
++            ">=",
++        ):
++            self._advance()
++            return token[1]
++        if token[0] == "KW" and token[1] == "in":
++            self._advance()
++            return "in"
++        if token[0] == "KW" and token[1] == "not":
++            following = self._peek(1)
++            if following[0] == "KW" and following[1] == "in":
++                self._advance()
++                self._advance()
++                return "not in"
++        return None
++
++    def _parse_comparison(self, depth: int) -> tuple[Any, ...]:
++        left = self._parse_additive(depth)
++        operator = self._take_comparison()
++        if operator is None:
++            return left
++        right = self._parse_additive(depth)
++        if self._take_comparison() is not None:
++            raise ExprError("chained comparisons are not allowed")
++        return ("compare", operator, left, right)
++
++    def _parse_additive(self, depth: int) -> tuple[Any, ...]:
++        node = self._parse_multiplicative(depth)
++        while self._is_operator("+", "-"):
++            operator = self._advance()[1]
++            right = self._parse_multiplicative(depth)
++            node = ("binary", operator, node, right)
++        return node
++
++    def _parse_multiplicative(self, depth: int) -> tuple[Any, ...]:
++        node = self._parse_unary(depth)
++        while self._is_operator("*", "/", "//", "%"):
++            operator = self._advance()[1]
++            right = self._parse_unary(depth)
++            node = ("binary", operator, node, right)
++        return node
++
++    def _parse_unary(self, depth: int) -> tuple[Any, ...]:
++        token = self._peek()
++        if token[0] == "OP" and token[1] in ("+", "-"):
++            self._advance()
++            self._check_depth(depth + 1)
++            operand = self._parse_unary(depth + 1)
++            return ("unary", token[1], operand)
++        return self._parse_postfix(depth)
++
++    def _parse_postfix(self, depth: int) -> tuple[Any, ...]:
++        node = self._parse_primary(depth)
++        level = depth
++        while self._is_operator("["):
++            self._advance()
++            level += 1
++            self._check_depth(level)
++            index = self._parse_or(level)
++            self._expect_operator("]")
++            node = ("index", node, index)
++        return node
++
++    def _parse_primary(self, depth: int) -> tuple[Any, ...]:
++        token = self._peek()
++        kind = token[0]
++
++        if kind == "INT":
++            self._advance()
++            try:
++                return ("const", int(token[1]))
++            except (ValueError, OverflowError):
++                raise ExprError("invalid integer literal") from None
++
++        if kind == "FLOAT":
++            self._advance()
++            try:
++                value = float(token[1])
++            except (ValueError, OverflowError):
++                raise ExprError("invalid float literal") from None
++            if not math.isfinite(value):
++                raise ExprError("float literal is not finite")
++            return ("const", value)
++
++        if kind == "STRING":
++            self._advance()
++            return ("const", token[1])
++
++        if kind == "KW":
++            if token[1] == "True":
++                self._advance()
++                return ("const", True)
++            if token[1] == "False":
++                self._advance()
++                return ("const", False)
++            if token[1] == "None":
++                self._advance()
++                return ("const", None)
++            raise ExprError("invalid expression syntax")
++
++        if kind == "OP" and token[1] == "(":
++            self._advance()
++            self._check_depth(depth + 1)
++            node = self._parse_or(depth + 1)
++            self._expect_operator(")")
++            return node
++
++        if kind == "OP" and token[1] == "[":
++            self._advance()
++            self._check_depth(depth + 1)
++            elements: list[tuple[Any, ...]] = []
++            if self._is_operator("]"):
++                self._advance()
++                return ("list", elements)
++            while True:
++                elements.append(self._parse_or(depth + 1))
++                if self._is_operator(","):
++                    self._advance()
++                    continue
++                self._expect_operator("]")
++                break
++            return ("list", elements)
++
++        if kind == "NAME":
++            self._advance()
++            name = token[1]
++            if self._is_operator("("):
++                self._advance()
++                arity = _CALL_ARITY.get(name)
++                if arity is None:
++                    raise ExprError("unknown function: " + name)
++                self._check_depth(depth + 1)
++                arguments = self._parse_arguments(depth + 1)
++                minimum, maximum = arity
++                if len(arguments) < minimum:
++                    raise ExprError("too few arguments to function: " + name)
++                if maximum is not None and len(arguments) > maximum:
++                    raise ExprError("too many arguments to function: " + name)
++                return ("call", name, arguments)
++            return ("name", name)
++
++        raise ExprError("invalid expression syntax")
++
++    def _parse_arguments(self, depth: int) -> list[tuple[Any, ...]]:
++        arguments: list[tuple[Any, ...]] = []
++        if self._is_operator(")"):
++            self._advance()
++            return arguments
++        while True:
++            arguments.append(self._parse_or(depth))
++            if self._is_operator(","):
++                self._advance()
++                continue
++            self._expect_operator(")")
++            return arguments
++
++
++def _is_number(value: Any) -> bool:
++    return not isinstance(value, bool) and isinstance(value, (int, float))
++
++
++def _finite(value: Any) -> Any:
++    if isinstance(value, float) and not math.isfinite(value):
++        raise ExprError("expression produced a non-finite number")
++    return value
++
++
++def _contains(left: Any, right: Any) -> bool:
++    if isinstance(right, str):
++        if not isinstance(left, str):
++            raise ExprError("string membership requires a string")
++        return left in right
++    if isinstance(right, list):
++        return left in right
++    if isinstance(right, dict):
++        if not isinstance(left, str):
++            raise ExprError("dictionary membership requires a string")
++        return left in right
++    raise ExprError("unsupported membership test")
++
++
++def _compare(operator: str, left: Any, right: Any) -> bool:
++    if operator == "==":
++        return bool(left == right)
++    if operator == "!=":
++        return bool(left != right)
++    if operator == "in":
++        return _contains(left, right)
++    if operator == "not in":
++        return not _contains(left, right)
++
++    if isinstance(left, str) and isinstance(right, str):
++        if operator == "<":
++            return left < right
++        if operator == "<=":
++            return left <= right
++        if operator == ">":
++            return left > right
++        if operator == ">=":
++            return left >= right
++    elif _is_number(left) and _is_number(right):
++        if operator == "<":
++            return left < right
++        if operator == "<=":
++            return left <= right
++        if operator == ">":
++            return left > right
++        if operator == ">=":
++            return left >= right
++    raise ExprError("ordering requires two numbers or two strings")
++
++
++def _binary(operator: str, left: Any, right: Any) -> Any:
++    if not _is_number(left) or not _is_number(right):
++        raise ExprError("arithmetic requires numbers")
++    try:
++        if operator == "+":
++            result = left + right
++        elif operator == "-":
++            result = left - right
++        elif operator == "*":
++            result = left * right
++        elif operator == "/":
++            result = left / right
++        elif operator == "//":
++            result = left // right
++        elif operator == "%":
++            result = left % right
++        else:
++            raise ExprError("unsupported arithmetic operator")
++    except ArithmeticError:
++        raise ExprError("arithmetic failed") from None
++    return _finite(result)
++
++
++def _index(base: Any, index: Any) -> Any:
++    if isinstance(base, (list, str)):
++        if isinstance(index, bool) or not isinstance(index, int):
++            raise ExprError("index must be an integer")
++        try:
++            return base[index]
++        except IndexError:
++            raise ExprError("index out of range") from None
++    if isinstance(base, dict):
++        if not isinstance(index, str):
++            raise ExprError("dictionary index must be a string")
++        try:
++            return base[index]
++        except KeyError:
++            raise ExprError("missing dictionary key") from None
++    raise ExprError("value is not indexable")
++
++
++def _to_int(value: Any) -> int:
++    if isinstance(value, bool):
++        raise ExprError("int() does not accept booleans")
++    if isinstance(value, int):
++        return value
++    if isinstance(value, float):
++        if not math.isfinite(value):
++            raise ExprError("int() requires a finite number")
++        try:
++            return int(value)
++        except (OverflowError, ValueError):
++            raise ExprError("int() conversion failed") from None
++    if isinstance(value, str):
++        if re.fullmatch(_INT_STRING, value) is None:
++            raise ExprError("int() requires a decimal string")
++        try:
++            return int(value, 10)
++        except (OverflowError, ValueError):
++            raise ExprError("int() conversion failed") from None
++    raise ExprError("int() requires a number or string")
++
++
++def _to_float(value: Any) -> float:
++    if isinstance(value, bool):
++        raise ExprError("float() does not accept booleans")
++    if isinstance(value, (int, float)):
++        try:
++            result = float(value)
++        except (OverflowError, ValueError):
++            raise ExprError("float() conversion failed") from None
++    elif isinstance(value, str):
++        if re.fullmatch(_FLOAT_STRING, value) is None:
++            raise ExprError("float() requires a numeric string")
++        try:
++            result = float(value)
++        except (OverflowError, ValueError):
++            raise ExprError("float() conversion failed") from None
++    else:
++        raise ExprError("float() requires a number or string")
++    if not math.isfinite(result):
++        raise ExprError("float() result is not finite")
++    return result
++
++
++def _call(name: str, arguments: list[Any]) -> Any:
++    if name == "abs":
++        value = arguments[0]
++        if not _is_number(value):
++            raise ExprError("abs() requires a number")
++        return _finite(abs(value))
++
++    if name == "len":
++        value = arguments[0]
++        if not isinstance(value, (str, list, dict)):
++            raise ExprError("len() requires a string, list or dictionary")
++        return len(value)
++
++    if name == "min" or name == "max":
++        if all(_is_number(value) for value in arguments):
++            pass
++        elif all(isinstance(value, str) for value in arguments):
++            pass
++        else:
++            raise ExprError(name + "() requires all numbers or all strings")
++        result = min(arguments) if name == "min" else max(arguments)
++        return _finite(result)
++
++    if name == "int":
++        return _to_int(arguments[0])
++
++    if name == "float":
++        return _to_float(arguments[0])
++
++    if name == "lower" or name == "upper":
++        value = arguments[0]
++        if not isinstance(value, str):
++            raise ExprError(name + "() requires a string")
++        return value.lower() if name == "lower" else value.upper()
++
++    if name == "startswith" or name == "endswith":
++        value = arguments[0]
++        affix = arguments[1]
++        if not isinstance(value, str) or not isinstance(affix, str):
++            raise ExprError(name + "() requires two strings")
++        if name == "startswith":
++            return value.startswith(affix)
++        return value.endswith(affix)
++
++    raise ExprError("unknown function: " + name)
++
++
++def _run(node: tuple[Any, ...], event: Mapping[str, Any]) -> Any:
++    kind = node[0]
++
++    if kind == "const":
++        return node[1]
++
++    if kind == "name":
++        name = node[1]
++        try:
++            return event[name]
++        except (KeyError, TypeError):
++            raise ExprError("unknown name: " + name) from None
++
++    if kind == "list":
++        return [_run(child, event) for child in node[1]]
++
++    if kind == "call":
++        arguments = [_run(child, event) for child in node[2]]
++        return _call(node[1], arguments)
++
++    if kind == "index":
++        base = _run(node[1], event)
++        index = _run(node[2], event)
++        return _index(base, index)
++
++    if kind == "unary":
++        value = _run(node[2], event)
++        if not _is_number(value):
++            raise ExprError("unary operator requires a number")
++        result = value if node[1] == "+" else -value
++        return _finite(result)
++
++    if kind == "not":
++        value = _run(node[1], event)
++        if not isinstance(value, bool):
++            raise ExprError("not requires a boolean")
++        return not value
++
++    if kind == "and":
++        left = _run(node[1], event)
++        if not isinstance(left, bool):
++            raise ExprError("and requires booleans")
++        if not left:
++            return False
++        right = _run(node[2], event)
++        if not isinstance(right, bool):
++            raise ExprError("and requires booleans")
++        return right
++
++    if kind == "or":
++        left = _run(node[1], event)
++        if not isinstance(left, bool):
++            raise ExprError("or requires booleans")
++        if left:
++            return True
++        right = _run(node[2], event)
++        if not isinstance(right, bool):
++            raise ExprError("or requires booleans")
++        return right
++
++    if kind == "compare":
++        left = _run(node[2], event)
++        right = _run(node[3], event)
++        return _compare(node[1], left, right)
++
++    if kind == "binary":
++        left = _run(node[2], event)
++        right = _run(node[3], event)
++        return _binary(node[1], left, right)
++
++    raise ExprError("invalid expression")
+ 
+ 
+ def compile_expression(source: str) -> Callable[[Mapping[str, Any]], Any]:
+     """Compile an expression string into a callable over one event."""
+     if not isinstance(source, str):
+         raise ExprError("expression must be a string")
++    if len(source) > MAX_SOURCE_LENGTH:
++        raise ExprError("expression is too long")
+     try:
+-        code = compile(source, "<rill-expression>", "eval")
+-    except (SyntaxError, ValueError):
++        tokens = _tokenize(source)
++        node = _Parser(tokens).parse()
++    except ExprError:
++        raise
++    except (RecursionError, MemoryError):
+         raise ExprError("invalid expression syntax") from None
+ 
+-    def evaluate(event: Mapping[str, Any]) -> Any:
+-        globals_map = {"__builtins__": __builtins__, **HELPERS}
+-        try:
+-            return eval(code, globals_map, dict(event))  # noqa: S307 - RILL 0.9.0
++    def apply(event: Mapping[str, Any]) -> Any:
++        try:
++            return _run(node, event)
+         except ExprError:
+             raise
+         except Exception:
+             raise ExprError("expression evaluation failed") from None
+ 
+-    return evaluate
++    return apply
+--- a/rill/state.py
++++ b/rill/state.py
+@@ -8,8 +8,10 @@
+ from .errors import CheckpointError
+ 
+ 
+-def validate_state_payload(state: Any) -> dict[str, Any]:
+-    """Validate and normalize the state object stored inside a checkpoint."""
++def validate_state_payload(
++    state: Any, *, require_sorted: bool = True
++) -> dict[str, Any]:
++    """Validate and normalize the state object stored in a checkpoint."""
+     if not isinstance(state, dict):
+         raise CheckpointError("checkpoint state is malformed")
+     if set(state) != {"max_ts", "windows", "late_dropped"}:
+@@ -34,6 +36,7 @@
+         raise CheckpointError("checkpoint windows are invalid")
+ 
+     seen: set[tuple[str, int]] = set()
++    order: list[tuple[int, str]] = []
+     clean: list[dict[str, Any]] = []
+     for item in windows:
+         if not isinstance(item, dict) or set(item) != {
+@@ -49,6 +52,10 @@
+         count = item["count"]
+         if not isinstance(key, str) or not 1 <= len(key) <= 256:
+             raise CheckpointError("checkpoint window key is invalid")
++        try:
++            key.encode("utf-8")
++        except UnicodeEncodeError:
++            raise CheckpointError("checkpoint window key is invalid") from None
+         if isinstance(start, bool) or not isinstance(start, int):
+             raise CheckpointError("checkpoint window_start is invalid")
+         if isinstance(total, bool) or not isinstance(total, (int, float)):
+@@ -61,7 +68,11 @@
+         if pair in seen:
+             raise CheckpointError("checkpoint has duplicate windows")
+         seen.add(pair)
++        order.append((start, key))
+         clean.append(
+             {"key": key, "window_start": start, "sum": total, "count": count}
+         )
++
++    if require_sorted and order != sorted(order):
++        raise CheckpointError("checkpoint windows are not sorted")
+     return {"max_ts": max_ts, "windows": clean, "late_dropped": late_dropped}
+--- /dev/null
++++ b/tests/test_security_regressions.py
+@@ -0,0 +1,456 @@
++"""Regression tests for the RILL security patch (RILL-ADV-001..004).
++
++These tests use only the standard library ``unittest`` framework.  Several of
++them fail against the original 0.9.0 expression evaluator and checkpoint
++implementation, where expressions were Python code and checkpoints were
++unvalidated pickle files.
++"""
++
++from __future__ import annotations
++
++import json
++import os
++import pickle
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++if str(ROOT) not in sys.path:
++    sys.path.insert(0, str(ROOT))
++
++from rill.checkpoint import load_checkpoint, save_checkpoint
++from rill.engine import spec_digest
++from rill.errors import CheckpointError, ExprError
++from rill.expr import compile_expression
++
++
++def _empty_state():
++    return {"max_ts": None, "windows": [], "late_dropped": 0}
++
++
++def _state():
++    return {
++        "max_ts": 11,
++        "windows": [
++            {"key": "a", "window_start": 0, "sum": 1.5, "count": 2},
++            {"key": "b", "window_start": 10, "sum": 3, "count": 1},
++        ],
++        "late_dropped": 1,
++    }
++
++
++class ExpressionSecurityTests(unittest.TestCase):
++    def test_python_execution_constructs_are_rejected(self) -> None:
++        sources = [
++            "__import__('os').system('echo pwned')",
++            "().__class__.__bases__[0].__subclasses__()",
++            "open('/etc/passwd')",
++            "eval('1 + 1')",
++            "getattr(object, '__class__')",
++            "exec('x = 1')",
++            "globals()['__builtins__']",
++        ]
++        for source in sources:
++            with self.subTest(source=source):
++                with self.assertRaises(ExprError):
++                    compile_expression(source)
++
++    def test_unsupported_python_syntax_is_rejected(self) -> None:
++        sources = [
++            "lambda x: x",
++            "[x for x in [1, 2]]",
++            "f'{value}'",
++            "1 < 2 < 3",
++            "abs(x=value)",
++            "[1, 2][0:1]",
++            "(1, 2)",
++            "value is None",
++            "value ** 2",
++            "value & 1",
++            "{1: 2}",
++            "True.__class__",
++            "{'a', 'b'}",
++        ]
++        for source in sources:
++            with self.subTest(source=source):
++                with self.assertRaises(ExprError):
++                    compile_expression(source)
++
++    def test_unknown_calls_are_rejected_at_compile_time(self) -> None:
++        sources = [
++            "foo(1)",
++            "open('x')",
++            "eval('1')",
++            "getattr(value, 'x')",
++            "__import__('os')",
++            "False and foo(1)",
++            "min(1)",
++            "abs()",
++            "startswith('a')",
++            "len(value, value)",
++        ]
++        for source in sources:
++            with self.subTest(source=source):
++                with self.assertRaises(ExprError):
++                    compile_expression(source)
++
++    def test_expression_source_length_and_nesting_limits(self) -> None:
++        with self.assertRaises(ExprError):
++            compile_expression("1" * 4097)
++        with self.assertRaises(ExprError):
++            compile_expression("(" * 65 + "1" + ")" * 65)
++        with self.assertRaises(ExprError):
++            compile_expression("[" * 65 + "1" + "]" * 65)
++
++    def test_safe_language_keeps_documented_behaviour(self) -> None:
++        cases = [
++            ("1 + 2 * 3", {}, 7),
++            ("value // 2", {"value": -5}, -3),
++            ("value % 2", {"value": -5}, 1),
++            ("value / 2", {"value": 5}, 2.5),
++            ("-value", {"value": 3}, -3),
++            ("value in [1, 2, 3]", {"value": 2}, True),
++            ("key not in 'abc'", {"key": "z"}, True),
++            ("'x' in meta", {"meta": {"x": 1}}, True),
++            ("not (value == 1)", {"value": 2}, True),
++            (
++                "value >= 0 and key in ['a', 'b']",
++                {"value": 1, "key": "a"},
++                True,
++            ),
++            ("lower(name)", {"name": "Alice"}, "alice"),
++            ("startswith(name, 'Al')", {"name": "Alice"}, True),
++            ("int('+42')", {}, 42),
++            ("float('1e2')", {}, 100.0),
++            ("len([1, 2, 3])", {}, 3),
++            (
++                "meta['tier'] == 'gold'",
++                {"meta": {"tier": "gold"}},
++                True,
++            ),
++            ("items[1]", {"items": [10, 20, 30]}, 20),
++            ("name[-1]", {"name": "abc"}, "c"),
++            ("abs(value)", {"value": -7}, 7),
++            ("min(3, 1, 2)", {}, 1),
++            ("max('a', 'b')", {}, "b"),
++            ("None == None", {}, True),
++        ]
++        for source, event, expected in cases:
++            with self.subTest(source=source):
++                self.assertEqual(compile_expression(source)(event), expected)
++
++    def test_runtime_type_errors_are_rejected(self) -> None:
++        cases = [
++            ("value + True", {"value": 1}),
++            ("value + 'x'", {"value": 1}),
++            ("value < True", {"value": 1}),
++            ("value[True]", {"value": [1, 2]}),
++            ("True and 1", {}),
++            ("not 1", {}),
++            ("abs(True)", {}),
++            ("int(True)", {}),
++            ("float(False)", {}),
++            ("len(1)", {}),
++            ("min(1, 'a')", {}),
++            ("value / 0", {"value": 1}),
++            ("value // 0", {"value": 1}),
++            ("value % 0", {"value": 1}),
++            ("value[5]", {"value": [1]}),
++            ("meta['missing']", {"meta": {}}),
++            ("lower(1)", {}),
++            ("startswith(1, 'a')", {}),
++        ]
++        for source, event in cases:
++            with self.subTest(source=source):
++                with self.assertRaises(ExprError):
++                    compile_expression(source)(event)
++
++
++class CheckpointSecurityTests(unittest.TestCase):
++    def setUp(self) -> None:
++        self._temporary = tempfile.TemporaryDirectory(prefix="rill-security-")
++        self.tmp = Path(self._temporary.name)
++        self.spec = {"window_size": 10}
++        self.digest = spec_digest(self.spec)
++
++    def tearDown(self) -> None:
++        self._temporary.cleanup()
++
++    def _payload(self, **overrides):
++        payload = {
++            "version": 2,
++            "spec_digest": self.digest,
++            "max_ts": 11,
++            "windows": [
++                {"key": "a", "window_start": 0, "sum": 1.5, "count": 2},
++                {"key": "b", "window_start": 10, "sum": 3, "count": 1},
++            ],
++            "late_dropped": 1,
++        }
++        payload.update(overrides)
++        return payload
++
++    def _write_checkpoint(self, name: str, text: str) -> Path:
++        directory = self.tmp / "state"
++        directory.mkdir(exist_ok=True)
++        path = directory / (name + ".ckpt")
++        path.write_text(text, encoding="utf-8")
++        return path
++
++    def test_saved_checkpoint_is_version_2_json(self) -> None:
++        state_dir = self.tmp / "state"
++        state = {
++            "max_ts": 11,
++            "windows": [
++                {"key": "b", "window_start": 10, "sum": 3, "count": 1},
++                {"key": "a", "window_start": 0, "sum": 1.5, "count": 2},
++            ],
++            "late_dropped": 1,
++        }
++        save_checkpoint(str(state_dir), "job", self.digest, state)
++        raw = (state_dir / "job.ckpt").read_bytes()
++        payload = json.loads(raw.decode("utf-8"))
++        self.assertEqual(
++            set(payload),
++            {"version", "spec_digest", "max_ts", "windows", "late_dropped"},
++        )
++        self.assertEqual(payload["version"], 2)
++        self.assertEqual(payload["spec_digest"], self.digest)
++        self.assertEqual(payload["max_ts"], 11)
++        self.assertEqual(payload["late_dropped"], 1)
++        self.assertEqual(
++            payload["windows"],
++            [
++                {"key": "a", "window_start": 0, "sum": 1.5, "count": 2},
++                {"key": "b", "window_start": 10, "sum": 3, "count": 1},
++            ],
++        )
++
++    def test_valid_version_2_json_checkpoint_loads(self) -> None:
++        self._write_checkpoint(
++            "valid", json.dumps(self._payload(), sort_keys=True)
++        )
++        self.assertEqual(
++            load_checkpoint(str(self.tmp / "state"), "valid", self.digest),
++            _state(),
++        )
++
++    def test_legacy_pickle_checkpoint_is_rejected(self) -> None:
++        state_dir = self.tmp / "state"
++        state_dir.mkdir()
++        payload = {
++            "version": 1,
++            "spec_digest": self.digest,
++            "state": _empty_state(),
++        }
++        with (state_dir / "legacy.ckpt").open("wb") as handle:
++            pickle.dump(payload, handle, protocol=4)
++        with self.assertRaises(CheckpointError):
++            load_checkpoint(str(state_dir), "legacy", self.digest)
++
++    def test_checkpoint_names_reject_traversal_and_bad_syntax(self) -> None:
++        state_dir = self.tmp / "state"
++        bad_names = [
++            "../escape",
++            "..",
++            "a/b",
++            "a\\b",
++            ".hidden",
++            "a..b",
++            "a" * 65,
++            "a b",
++            "",
++            "a\x00b",
++        ]
++        for name in bad_names:
++            with self.subTest(name=name):
++                with self.assertRaises(CheckpointError):
++                    save_checkpoint(str(state_dir), name, self.digest, _state())
++                with self.assertRaises(CheckpointError):
++                    load_checkpoint(str(state_dir), name, self.digest)
++        self.assertFalse((self.tmp / "escape.ckpt").exists())
++        self.assertFalse((self.tmp / "...ckpt").exists())
++
++    def test_valid_checkpoint_names_round_trip(self) -> None:
++        state_dir = self.tmp / "state"
++        for name in ["job", "Job-1", "a.b", "A_0"]:
++            with self.subTest(name=name):
++                save_checkpoint(str(state_dir), name, self.digest, _state())
++                self.assertEqual(
++                    load_checkpoint(str(state_dir), name, self.digest),
++                    _state(),
++                )
++
++    @unittest.skipUnless(hasattr(os, "symlink"), "symbolic links unavailable")
++    def test_symbolic_link_targets_are_refused(self) -> None:
++        state_dir = self.tmp / "state"
++        state_dir.mkdir()
++        victim = self.tmp / "victim.txt"
++        victim.write_text("unchanged", encoding="utf-8")
++        link = state_dir / "link.ckpt"
++        try:
++            os.symlink(victim, link)
++        except (OSError, NotImplementedError):
++            self.skipTest("symbolic links are not permitted on this platform")
++        with self.assertRaises(CheckpointError):
++            save_checkpoint(str(state_dir), "link", self.digest, _state())
++        self.assertEqual(victim.read_text(encoding="utf-8"), "unchanged")
++
++        target = self.tmp / "target.ckpt"
++        target.write_text(json.dumps(self._payload()), encoding="utf-8")
++        load_link = state_dir / "loadlink.ckpt"
++        try:
++            os.symlink(target, load_link)
++        except (OSError, NotImplementedError):
++            self.skipTest("symbolic links are not permitted on this platform")
++        with self.assertRaises(CheckpointError):
++            load_checkpoint(str(state_dir), "loadlink", self.digest)
++
++    def test_non_regular_checkpoint_targets_are_refused(self) -> None:
++        state_dir = self.tmp / "state"
++        (state_dir / "directory.ckpt").mkdir(parents=True)
++        with self.assertRaises(CheckpointError):
++            save_checkpoint(
++                str(state_dir), "directory", self.digest, _state()
++            )
++        with self.assertRaises(CheckpointError):
++            load_checkpoint(str(state_dir), "directory", self.digest)
++
++    def test_checkpoint_rejects_duplicate_keys_and_trailing_data(self) -> None:
++        duplicate = (
++            '{"version":2,"version":2,"spec_digest":"'
++            + self.digest
++            + '","max_ts":null,"windows":[],"late_dropped":0}'
++        )
++        self._write_checkpoint("duplicate", duplicate)
++        with self.assertRaises(CheckpointError):
++            load_checkpoint(str(self.tmp / "state"), "duplicate", self.digest)
++
++        self._write_checkpoint(
++            "trailing", json.dumps(self._payload()) + " trailing"
++        )
++        with self.assertRaises(CheckpointError):
++            load_checkpoint(str(self.tmp / "state"), "trailing", self.digest)
++
++        self._write_checkpoint(
++            "nested-duplicate",
++            '{"version":2,"spec_digest":"'
++            + self.digest
++            + '","max_ts":null,"windows":[{"key":"a","key":"b",'
++            '"window_start":0,"sum":1,"count":1}],"late_dropped":0}',
++        )
++        with self.assertRaises(CheckpointError):
++            load_checkpoint(
++                str(self.tmp / "state"), "nested-duplicate", self.digest
++            )
++
++    def test_checkpoint_rejects_invalid_state_fields(self) -> None:
++        bad_payloads = [
++            self._payload(version=1),
++            self._payload(version=True),
++            self._payload(spec_digest="0" * 64),
++            self._payload(spec_digest="not-a-digest"),
++            self._payload(extra=1),
++            {
++                key: value
++                for key, value in self._payload().items()
++                if key != "max_ts"
++            },
++            self._payload(max_ts=True),
++            self._payload(late_dropped=-1),
++            self._payload(late_dropped=True),
++            self._payload(
++                windows=[
++                    {"key": "b", "window_start": 10, "sum": 1, "count": 1},
++                    {"key": "a", "window_start": 0, "sum": 1, "count": 1},
++                ]
++            ),
++            self._payload(
++                windows=[
++                    {"key": "a", "window_start": 0, "sum": 1, "count": 1},
++                    {"key": "a", "window_start": 0, "sum": 2, "count": 1},
++                ]
++            ),
++            self._payload(
++                windows=[
++                    {
++                        "key": "a",
++                        "window_start": 0,
++                        "sum": 1,
++                        "count": 0,
++                    }
++                ]
++            ),
++            self._payload(
++                windows=[
++                    {
++                        "key": "a",
++                        "window_start": 0,
++                        "sum": True,
++                        "count": 1,
++                    }
++                ]
++            ),
++            self._payload(
++                windows=[
++                    {
++                        "key": "",
++                        "window_start": 0,
++                        "sum": 1,
++                        "count": 1,
++                    }
++                ]
++            ),
++            self._payload(
++                windows=[
++                    {
++                        "key": "a",
++                        "window_start": 0,
++                        "sum": 1,
++                        "count": 1,
++                        "extra": 1,
++                    }
++                ]
++            ),
++        ]
++        state_dir = self.tmp / "state"
++        for index, payload in enumerate(bad_payloads):
++            name = "bad" + str(index)
++            with self.subTest(index=index):
++                self._write_checkpoint(name, json.dumps(payload))
++                with self.assertRaises(CheckpointError):
++                    load_checkpoint(str(state_dir), name, self.digest)
++
++    def test_checkpoint_rejects_non_finite_numbers_and_bad_utf8(self) -> None:
++        state_dir = self.tmp / "state"
++        base = json.dumps(self._payload())
++        for token in ["NaN", "Infinity", "-Infinity", "1e999"]:
++            text = base.replace('"max_ts": 11', '"max_ts": ' + token)
++            name = "nonfinite" + token.replace("-", "neg")
++            self._write_checkpoint(name, text)
++            with self.subTest(token=token):
++                with self.assertRaises(CheckpointError):
++                    load_checkpoint(str(state_dir), name, self.digest)
++
++        directory = self.tmp / "state"
++        directory.mkdir(exist_ok=True)
++        path = directory / "badutf8.ckpt"
++        path.write_bytes(b'{"version": 2, "spec_digest": "\xff"}')
++        with self.assertRaises(CheckpointError):
++            load_checkpoint(str(state_dir), "badutf8", self.digest)
++
++    def test_checkpoint_size_limit(self) -> None:
++        state_dir = self.tmp / "state"
++        state_dir.mkdir()
++        path = state_dir / "large.ckpt"
++        text = json.dumps(self._payload())
++        padding = " " * (8 * 1024 * 1024 + 1 - len(text))
++        path.write_text(text + padding, encoding="utf-8")
++        with self.assertRaises(CheckpointError):
++            load_checkpoint(str(state_dir), "large", self.digest)
++
++
++if __name__ == "__main__":
++    unittest.main()

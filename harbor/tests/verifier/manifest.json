@@ -1,0 +1,12 @@
+{
+  "protected_files": {
+    "README.md": "6e679127aefd8e7aba539d05972b1294053ac40c409ae8244e0d014aad8400fe",
+    "docs/SECURITY_ADVISORY.md": "f22fa077f0384bd8337ca0865653b7d6dc2483cbd9ef60acbb67b94402a44fd5",
+    "docs/SPEC.md": "34202cce799e591cec1eb4aa63220bc7cb8a11c5708e9edb46515e1903063f46",
+    "examples/events.jsonl": "4166fecba486dcef3c82c5768448fe161720fc8fc1fb588376db1c2e3ba815b0",
+    "examples/spec.json": "b77d5933262f9deea1c8a86b569732ee47dfc7ea2af1f5f6aa53ee1f623c913f",
+    "tests/test_public.py": "3141288d7164fea9a39cdf9cde37d04354c3a403fca748c66b2dd6782af40531"
+  },
+  "public_test_count": 15,
+  "task": "RILL security patching"
+}

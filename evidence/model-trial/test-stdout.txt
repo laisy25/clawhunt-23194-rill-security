@@ -1,0 +1,6 @@
+RILL verifier -- score 100.0/100 | resolved=True | reward=1.0
+  correctness 60.0/60 (hidden 48/48, security 19/19, functional 29/29, public 15/15)
+  test_quality 15.0/15 (functions 17, assertions 33, baseline failures 6)
+  code_quality 10.0/10 | scope 10.0/10 | style 5.0/5
+  blocking: {'security': True, 'functional': True, 'scope_integrity': True, 'regression_tests': True}
+reward: 1

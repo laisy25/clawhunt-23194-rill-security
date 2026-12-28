@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+jobs/
+scratch/
+trial/**/__pycache__/
+out/
+rubric.json
+reward.txt
